@@ -11,8 +11,6 @@ import {
   getPublicEvent,
   publicEventToFlow,
   reserveWishlistItem,
-  startTransferGift,
-  markTransferSent,
   listTransfers,
   deleteGoal,
   deleteWishlistItem,
@@ -30,7 +28,6 @@ import {
   startCardGift,
   type HostRsvp,
   type RsvpStatus,
-  type TransferDetails,
 } from "@/lib/host-events";
 import { ApiError, apiErrorMessage } from "@/lib/api";
 import { cn } from "@/lib/cn";
@@ -98,7 +95,6 @@ type StoredEvent = {
   cover?: string | null;
   gallery?: string[];
   items?: StoredItem[];
-  acceptsTransfers?: boolean; // host added a bank account (guest view)
   acceptsCard?: boolean; // guests can also pay by card on Paystack (guest view)
   rsvpEnabled?: boolean; // guests say if they're attending (only with a venue)
   rsvpPartyMax?: number; // most people per reply, the guest included
@@ -625,7 +621,6 @@ export function EventOverview({ guest = false }: { guest?: boolean } = {}) {
       {contribute && (
         <ContributeModal
           slug={ev.slug}
-          acceptsTransfers={!!ev.acceptsTransfers}
           acceptsCard={!!ev.acceptsCard}
           item={contribute}
           recipient={RECIPIENT[ev.occasion] ?? "the celebrant"}
@@ -681,7 +676,6 @@ const QUICK_AMOUNTS = [5000, 10000, 25000, 50000];
 
 function ContributeModal({
   slug,
-  acceptsTransfers,
   acceptsCard = false,
   item,
   recipient,
@@ -689,7 +683,6 @@ function ContributeModal({
   onChanged,
 }: {
   slug?: string;
-  acceptsTransfers: boolean;
   acceptsCard?: boolean;
   item: StoredItem;
   recipient: string;
@@ -711,8 +704,6 @@ function ContributeModal({
   // Optional: we tell the guest when it's received, and the host can thank them.
   const [email, setEmail] = useState("");
   const [done, setDone] = useState(false);
-  // Cash gifts: after Submit the guest sees the host's account to transfer into.
-  const [transfer, setTransfer] = useState<TransferDetails | null>(null);
   // Buy the gift: the 10-minute hold this guest has on the item.
   const [hold, setHold] = useState<{ token: string; until: number; giftToken: string } | null>(null);
   // The private link to this guest's gift page, once they've given.
@@ -721,13 +712,12 @@ function ContributeModal({
   const [error, setError] = useState("");
 
   const buying = canBuy && mode === "buy";
-  const cashUnavailable = !buying && (!acceptsTransfers || !slug);
+  // Cash gifts are paid on Paystack, straight into the host's bank account.
+  const cashUnavailable = !buying && (!acceptsCard || !slug);
   const overRemaining = !buying && remaining !== null && amount > remaining;
   const emailBad = email.trim() !== "" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
-  // Cash gifts: a bank transfer (no fee), or card/USSD/bank on Paystack, where
-  // the guest pays the fee on top and the host receives the whole gift.
-  const [payBy, setPayBy] = useState<"transfer" | "card">("transfer");
-  const byCard = !buying && acceptsCard && payBy === "card";
+  // The guest pays Paystack's fee on top, so the host receives the whole gift.
+  const byCard = !buying && !cashUnavailable;
   const [quote, setQuote] = useState<{ amount: number; fee: number; total: number } | null>(null);
   useEffect(() => {
     if (!byCard || !slug || amount <= 0) return;
@@ -785,28 +775,11 @@ function ContributeModal({
         rememberGift({ token: c.gift_token, slug: slug!, targetId: item.id });
         window.location.href = c.checkout_url;
       } catch (err) {
-        setError(apiErrorMessage(err, "We couldn’t start the card payment. Please try again, or send a bank transfer."));
+        setError(apiErrorMessage(err, "We couldn’t start the payment. Please try again."));
         onChanged();
         setBusy(false);
       }
       return;
-    }
-    setBusy(true);
-    setError("");
-    try {
-      const t = await startTransferGift(slug!, {
-        amount_kobo: amount * 100,
-        giver_name: name.trim(),
-        giver_email: email.trim() || undefined,
-        goal_id: item.type === "monetary" ? item.id : null,
-        wishlist_item_id: item.type === "physical" ? item.id : null,
-      });
-      setTransfer(t);
-    } catch (err) {
-      setError(apiErrorMessage(err, "We couldn’t start your gift. Please try again."));
-      onChanged(); // e.g. it was just bought or fully funded: refresh the list
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -836,20 +809,6 @@ function ContributeModal({
     setBusy(false);
     onChanged();
     onClose();
-  }
-
-  async function sent() {
-    if (!transfer || busy) return;
-    setBusy(true);
-    // Best effort: the gift is already recorded; this just nudges the host.
-    await markTransferSent(slug!, transfer.gift_id).catch(() => {});
-    if (slug && transfer.gift_token) {
-      rememberGift({ token: transfer.gift_token, slug, targetId: item.id });
-      setGiftToken(transfer.gift_token);
-    }
-    setBusy(false);
-    setDone(true);
-    onChanged();
   }
 
   return (
@@ -895,16 +854,6 @@ function ContributeModal({
             error={error}
             onBought={boughtIt}
             onCancel={cancelHold}
-            onClose={onClose}
-          />
-        ) : transfer ? (
-          <TransferStep
-            details={transfer}
-            itemName={item.name}
-            recipient={recipient}
-            busy={busy}
-            onSent={sent}
-            onBack={() => setTransfer(null)}
             onClose={onClose}
           />
         ) : (
@@ -1040,53 +989,12 @@ function ContributeModal({
               </span>
             </WishField>
 
-            {!buying && acceptsCard && !cashUnavailable && (
-              <WishField label="How would you like to pay?">
-                <div className="flex flex-col gap-2" role="radiogroup" aria-label="How would you like to pay?">
-                  {(
-                    [
-                      { key: "transfer", title: "Bank transfer", sub: "Send it from your bank app. No fee." },
-                      {
-                        key: "card",
-                        title: "Card, USSD or bank",
-                        sub: `Pay instantly on Paystack${
-                          cardQuote && byCard ? `. ₦${cardQuote.fee.toLocaleString()} fee.` : ". A small fee applies."
-                        }`,
-                      },
-                    ] as const
-                  ).map((o) => (
-                    <button
-                      key={o.key}
-                      type="button"
-                      role="radio"
-                      aria-checked={payBy === o.key}
-                      onClick={() => setPayBy(o.key)}
-                      className={`flex items-center gap-3 rounded-[14px] border px-4 py-3 text-left transition ${
-                        payBy === o.key ? "border-teal bg-[#f0f7f9]" : "border-[#e8f1f3] bg-[#fbfbfb] hover:border-teal/50"
-                      }`}
-                    >
-                      <span
-                        className={`grid size-5 shrink-0 place-items-center rounded-full border-2 ${
-                          payBy === o.key ? "border-teal" : "border-[#cccccc]"
-                        }`}
-                      >
-                        {payBy === o.key && <span className="size-2.5 rounded-full bg-teal" />}
-                      </span>
-                      <span className="flex flex-col">
-                        <span className="text-[15px] font-medium text-[#1c1611]">{o.title}</span>
-                        <span className="text-[12px] text-[#6e6558]">{o.sub}</span>
-                      </span>
-                    </button>
-                  ))}
-                </div>
-                {byCard && cardQuote && (
-                  <p className="text-[13px] text-[#1c1611]">
-                    {`₦${cardQuote.amount.toLocaleString()} gift + ₦${cardQuote.fee.toLocaleString()} fee = `}
-                    <b>{`₦${cardQuote.total.toLocaleString()}`}</b>
-                    {`. ${recipient[0].toUpperCase() + recipient.slice(1)} receives the full ₦${cardQuote.amount.toLocaleString()}.`}
-                  </p>
-                )}
-              </WishField>
+            {byCard && cardQuote && (
+              <p className="-mt-2 rounded-[14px] border border-[#e8f1f3] bg-[#f0f7f9] px-4 py-3 text-[13px] leading-relaxed text-[#1c1611]">
+                {`₦${cardQuote.amount.toLocaleString()} gift + ₦${cardQuote.fee.toLocaleString()} fee = `}
+                <b>{`₦${cardQuote.total.toLocaleString()}`}</b>
+                {`. ${recipient[0].toUpperCase() + recipient.slice(1)} receives the full ₦${cardQuote.amount.toLocaleString()}.`}
+              </p>
             )}
 
             {overRemaining && remaining !== null && (
@@ -1123,17 +1031,13 @@ function ContributeModal({
                   : `Reserve ${item.name}`
                 : busy
                   ? "Just a moment…"
-                  : byCard
-                    ? `Pay${cardQuote ? ` ₦${cardQuote.total.toLocaleString()}` : ""}`
-                    : `Contribute${amount > 0 ? ` ₦${amount.toLocaleString()}` : ""}`}
+                  : `Pay${cardQuote ? ` ₦${cardQuote.total.toLocaleString()}` : ""}`}
             </button>
             {!cashUnavailable && (
               <p className="-mt-2 text-center text-[12px] text-[#9a9a9a]">
                 {buying
                   ? "Tap “I’ve bought it” once you’ve ordered it."
-                  : byCard
-                    ? "You’ll pay securely on Paystack, then come back here."
-                    : "Next, you’ll see the account to send your gift to."}
+                  : "Pay by card, bank transfer or USSD on Paystack, then come back here."}
               </p>
             )}
           </>
@@ -1183,13 +1087,32 @@ function GiftLinkCard({ token, recipient }: { token: string; recipient: string }
 }
 
 function CashGiftAccount({ account, href }: { account: BankAccount | null; href: string }) {
+  // Saved, but Paystack hasn't linked it yet: guests can't pay until it does.
+  if (account && !account.card_ready) {
+    return (
+      <div className="flex w-full max-w-[756px] flex-col gap-3 rounded-[18px] border border-[#f3e3c3] bg-[#fffaf0] p-[18px] sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-1">
+          <p className="font-dote text-[16px] font-medium tracking-[-0.4px] text-[#1c1611]">Check your bank account</p>
+          <p className="font-dote text-[14px] leading-relaxed text-[#7a5a1e]">
+            {`We couldn’t set up ${account.bank_name} ••${account.account_number.slice(-4)} for payments yet, so guests can’t send cash gifts. Please re-enter it.`}
+          </p>
+        </div>
+        <a
+          href={href}
+          className="flex h-[44px] shrink-0 items-center justify-center rounded-[50px] bg-teal px-5 font-dote text-[14px] font-medium text-teal-ink transition hover:brightness-95"
+        >
+          Update bank account
+        </a>
+      </div>
+    );
+  }
   if (!account) {
     return (
       <div className="flex w-full max-w-[756px] flex-col gap-3 rounded-[18px] border border-[#f3e3c3] bg-[#fffaf0] p-[18px] sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-col gap-1">
           <p className="font-dote text-[16px] font-medium tracking-[-0.4px] text-[#1c1611]">Add where cash gifts should go</p>
           <p className="font-dote text-[14px] leading-relaxed text-[#7a5a1e]">
-            Guests can&rsquo;t send cash gifts until you add the bank account they&rsquo;ll transfer to.
+            Guests can&rsquo;t send cash gifts until you add the bank account they should go to.
           </p>
         </div>
         <a
@@ -1296,116 +1219,6 @@ function HoldStep({
         I changed my mind
       </button>
     </>
-  );
-}
-
-/* Guest pays the host's own account: show where to send it + a reference. */
-function TransferStep({
-  details,
-  itemName,
-  recipient,
-  busy,
-  onSent,
-  onBack,
-  onClose,
-}: {
-  details: TransferDetails;
-  itemName: string;
-  recipient: string;
-  busy: boolean;
-  onSent: () => void;
-  onBack: () => void;
-  onClose: () => void;
-}) {
-  const naira = Math.round(details.amount_kobo / 100);
-  return (
-    <>
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <p className="text-[17px] font-medium tracking-[-0.3px] text-black">Send &#8358;{naira.toLocaleString()} by transfer</p>
-          <p className="text-[13px] text-[#7a7266]">Your gift toward {itemName}</p>
-        </div>
-        <button type="button" onClick={onClose} aria-label="Close" className="grid size-8 shrink-0 place-items-center rounded-full text-[#9a9a9a] transition hover:bg-black/5">
-          <CloseIcon className="size-5" />
-        </button>
-      </div>
-
-      <div className="flex flex-col divide-y divide-[#eef3f4] rounded-[14px] border border-[#e8f1f3] bg-[#fbfbfb] px-4">
-        <TransferRow label="Bank" value={details.bank_name} />
-        <TransferRow label="Account number" value={details.account_number} copy mono />
-        <TransferRow label="Account name" value={details.account_name || "—"} />
-        <TransferRow label="Amount" value={`₦${naira.toLocaleString()}`} copy={String(naira)} />
-        <TransferRow label="Reference" value={details.reference} copy mono highlight />
-      </div>
-
-      <p className="-mt-2 text-[13px] leading-relaxed text-[#5c5c5c]">
-        Add the <b className="font-semibold text-[#1c1611]">reference</b> to your transfer narration
-        {` so ${recipient} knows it’s from you. They’ll confirm your gift once it lands.`}
-      </p>
-
-      <button
-        type="button"
-        onClick={onSent}
-        disabled={busy}
-        className="h-[54px] w-full rounded-[50px] bg-teal text-[15px] font-medium tracking-[0.35px] text-teal-ink transition hover:brightness-95 disabled:opacity-70"
-      >
-        {busy ? "Just a moment…" : "I’ve sent it"}
-      </button>
-      <button type="button" onClick={onBack} className="-mt-3 text-center text-[13px] font-medium text-[#7a7266] transition hover:text-[#1c1611]">
-        Change amount
-      </button>
-    </>
-  );
-}
-
-function TransferRow({
-  label,
-  value,
-  copy,
-  mono,
-  highlight,
-}: {
-  label: string;
-  value: string;
-  copy?: boolean | string; // true = copy `value`; a string = copy that instead
-  mono?: boolean;
-  highlight?: boolean;
-}) {
-  const [copied, setCopied] = useState(false);
-  async function doCopy() {
-    try {
-      await navigator.clipboard.writeText(typeof copy === "string" ? copy : value);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      /* clipboard blocked; the value is still visible to copy by hand */
-    }
-  }
-  return (
-    <div className="flex items-center justify-between gap-3 py-3">
-      <div className="min-w-0">
-        <p className="text-[12px] text-[#7a7266]">{label}</p>
-        <p
-          className={`truncate text-[16px] font-semibold ${highlight ? "text-teal" : "text-[#1c1611]"} ${
-            mono ? "tracking-[1px] tabular-nums" : "tracking-[-0.2px]"
-          }`}
-        >
-          {value}
-        </p>
-      </div>
-      {copy && (
-        <button
-          type="button"
-          onClick={doCopy}
-          aria-label={`Copy ${label.toLowerCase()}`}
-          className={`h-[32px] shrink-0 rounded-[50px] border px-3 text-[12px] font-medium transition ${
-            copied ? "border-teal bg-teal text-teal-ink" : "border-teal/40 bg-white text-teal hover:bg-teal/5"
-          }`}
-        >
-          {copied ? "Copied" : "Copy"}
-        </button>
-      )}
-    </div>
   );
 }
 

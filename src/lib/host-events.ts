@@ -335,19 +335,7 @@ export function releaseWishlistItem(itemId: string) {
   return apiFetch<ApiWishlistItem>(`/host/wishlist-items/${itemId}/release/`, { method: "POST" });
 }
 
-/* ------------------------- cash gifts by bank transfer ------------------------- */
-/** What a guest sees after choosing an amount: the host's account + a reference. */
-export interface TransferDetails {
-  gift_id: string;
-  /** Private link to the guest's gift page (/gift/<token>). */
-  gift_token: string;
-  reference: string;
-  amount_kobo: number;
-  bank_name: string;
-  account_number: string;
-  account_name: string;
-}
-
+/* ------------------------- cash gifts (Paystack) ------------------------- */
 /** What a card gift costs the guest: the gift plus Paystack's fee. */
 export function cardGiftFee(slug: string, amountKobo: number) {
   return apiFetch<{ amount_kobo: number; fee_kobo: number; total_kobo: number }>(
@@ -367,27 +355,6 @@ export function startCardGift(
     // Paystack brings the guest back to this site (the API only honours sites it trusts).
     { method: "POST", body: { ...body, return_origin: window.location.origin }, auth: false },
   );
-}
-
-/** Guest starts a cash gift: records it as pending and returns where to pay. */
-export function startTransferGift(
-  slug: string,
-  body: {
-    amount_kobo: number;
-    giver_name: string;
-    giver_email?: string;
-    goal_id?: string | null;
-    wishlist_item_id?: string | null;
-    show_name?: boolean;
-    show_amount?: boolean;
-  },
-) {
-  return apiFetch<TransferDetails>(`/events/${slug}/transfers/`, { method: "POST", body, auth: false });
-}
-
-/** Guest tapped "I've sent it" — nudges the host to confirm. */
-export function markTransferSent(slug: string, giftId: string) {
-  return apiFetch(`/events/${slug}/transfers/${giftId}/sent/`, { method: "POST", auth: false });
 }
 
 /** A transfer gift as the host sees it on Manage. */
@@ -488,7 +455,6 @@ export function publicEventToFlow(e: PublicApiEvent) {
     // Same set the host sees: the cover is the gallery's first photo.
     gallery: [e.cover_image, ...(e.gallery || [])].filter(Boolean) as string[],
     items,
-    acceptsTransfers: !!e.accepts_transfers,
     acceptsCard: !!e.accepts_card,
   };
 }
