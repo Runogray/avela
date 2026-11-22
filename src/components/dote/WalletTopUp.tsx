@@ -1,25 +1,25 @@
 "use client";
 
-import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { BackArrow } from "./BackArrow";
 import { TransactionStatus } from "./TransactionStatus";
-import { recordWalletTx } from "@/lib/walletTx";
-import { confirmStubTopUp, topUp } from "@/lib/wallet";
+import { apiErrorMessage } from "@/lib/api";
+import { topUp, topUpFee, topUpStatus, type TopUpStatus } from "@/lib/wallet";
 
 /* ------------------------------------------------------------------ *
  * Dote, Wallet Top Up (mobile, Figma 14552:16663). Amount entry +
- * quick chips, Paystack escrow note, Continue to Paystack → status
- * screen (Figma 14556:19149).
+ * quick chips → pay on Paystack (fee on top, so the whole amount lands
+ * in the wallet). Paystack sends the host back here with ?reference=,
+ * and we show how it went (Figma 14556:19149 / 14556:19246).
  * ------------------------------------------------------------------ */
 
 const MIN = 500;
 const MAX = 2_000_000;
 const CHIPS = [5000, 10000, 25000, 50000];
-const BALANCE = 24000; // mock current balance (matches Wallet screen)
 
-const txDate = () =>
-  new Date().toLocaleString("en-US", {
+const txDate = (d: Date) =>
+  d.toLocaleString("en-US", {
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -27,55 +27,152 @@ const txDate = () =>
     minute: "2-digit",
     hour12: false,
   });
-const txRef = () => `TXN-${Math.floor(1000 + Math.random() * 9000)}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
 
-export function WalletTopUp({ onClose }: { onClose?: () => void } = {}) {
+/** The /wallet/top-up page: also where Paystack sends the host back to. */
+export function WalletTopUpRoute() {
+  const reference = useSearchParams().get("reference") || "";
+  return <WalletTopUp key={reference} returnRef={reference} />;
+}
+
+export function WalletTopUp({ onClose, returnRef = "" }: { onClose?: () => void; returnRef?: string } = {}) {
   const router = useRouter();
   const [amount, setAmount] = useState(10000);
-  const [done, setDone] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // Back from Paystack: the top-up we're showing the result of.
+  const reference = returnRef;
+  const [result, setResult] = useState<TopUpStatus | null>(null);
+  const [checking, setChecking] = useState(!!returnRef);
   const close = onClose ?? (() => router.push("/wallet"));
 
   const valid = amount >= MIN && amount <= MAX;
 
-  async function pay() {
-    if (busy) return;
-    setBusy(true);
+  // What it costs: the amount plus Paystack's fee on top.
+  const [quote, setQuote] = useState<{ amount: number; fee: number; total: number } | null>(null);
+  useEffect(() => {
+    if (!valid) return;
+    let alive = true;
+    const t = setTimeout(() => {
+      topUpFee(amount * 100)
+        .then((q) => alive && setQuote({ amount, fee: q.fee_kobo / 100, total: q.total_kobo / 100 }))
+        .catch(() => alive && setQuote(null));
+    }, 250);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [amount, valid]);
+  const fee = quote && quote.amount === amount ? quote : null;
+
+  async function check(ref: string) {
+    setChecking(true);
     try {
-      const res = await topUp(amount * 100); // kobo
-      // Live Paystack → redirect to the hosted checkout.
-      if (res.checkout_url && !/stub_/i.test(res.checkout_url)) {
-        window.location.href = res.checkout_url;
-        return;
-      }
-      // Dev stub → confirm immediately so the balance updates.
-      await confirmStubTopUp(res.checkout_url);
+      setResult(await topUpStatus(ref));
     } catch {
-      recordWalletTx("topup", amount); // offline fallback
+      setResult(null);
+    } finally {
+      setChecking(false);
     }
-    setBusy(false);
-    setDone(true);
   }
 
-  if (done) {
+  // Paystack sends the host back to /wallet/top-up?reference=...
+  useEffect(() => {
+    if (!returnRef) return;
+    let alive = true;
+    topUpStatus(returnRef)
+      .then((r) => alive && setResult(r))
+      .catch(() => alive && setResult(null))
+      .finally(() => alive && setChecking(false));
+    return () => {
+      alive = false;
+    };
+  }, [returnRef]);
+
+  async function pay() {
+    if (!valid || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await topUp(amount * 100); // kobo
+      window.location.href = res.checkout_url;
+    } catch (err) {
+      setError(apiErrorMessage(err, "We couldn’t start your top-up. Please try again."));
+      setBusy(false);
+    }
+  }
+
+  function startOver() {
+    router.replace("/wallet/top-up");
+  }
+
+  if (reference) {
+    const naira = (k: number) => Math.round(k / 100);
+    if (result?.status === "paid") {
+      const paid = new Date(result.paid_at || result.created_at);
+      return (
+        <TransactionStatus
+          variant="success"
+          amount={naira(result.amount_kobo)}
+          subtitle={`₦${naira(result.amount_kobo).toLocaleString()} has been added to your wallet.`}
+          rows={[
+            { label: "Amount", value: `+₦${naira(result.amount_kobo).toLocaleString()}`, accent: "green" },
+            { label: "Paystack fee", value: `₦${naira(result.fee_kobo).toLocaleString()}` },
+            { label: "Date", value: txDate(paid) },
+            { label: "Reference", value: result.reference },
+            { label: "Balance now", value: `₦${naira(result.balance_kobo).toLocaleString()}` },
+          ]}
+          buttonLabel="Wallet"
+          onPrimary={() => router.push("/wallet")}
+        />
+      );
+    }
+    if (result?.status === "failed") {
+      return (
+        <TransactionStatus
+          variant="failed"
+          amount={naira(result.amount_kobo)}
+          subtitle="Paystack didn’t take the payment, so nothing was charged. You can try again."
+          rows={[
+            { label: "Amount", value: `₦${naira(result.amount_kobo).toLocaleString()}`, accent: "red" },
+            { label: "Reference", value: result.reference },
+          ]}
+          buttonLabel="Try again"
+          onPrimary={startOver}
+        />
+      );
+    }
+    // Still open (or we couldn't check): Paystack may not have confirmed yet.
     return (
-      <TransactionStatus
-        variant="success"
-        amount={amount}
-        subtitle={`₦${amount.toLocaleString()} has been added to your wallet.`}
-        rows={[
-          { label: "Amount", value: `+₦${amount.toLocaleString()}`, accent: "green" },
-          { label: "Date", value: txDate() },
-          { label: "Transaction ID", value: txRef() },
-          { label: "Transaction type", value: "Transfer_in" },
-          { label: "Balance before", value: `₦${BALANCE.toLocaleString()}` },
-          { label: "Balance after", value: `₦${(BALANCE + amount).toLocaleString()}` },
-          { label: "Reference", value: "Paystack" },
-        ]}
-        buttonLabel="Wallet"
-        onPrimary={() => (onClose ? onClose() : router.push("/wallet?topped=1"))}
-        onClose={onClose}
-      />
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-white px-6 text-center font-dote">
+        {checking ? (
+          <span className="h-9 w-9 animate-spin rounded-full border-[3px] border-teal/25 border-t-teal" />
+        ) : (
+          <span className="grid size-14 place-items-center rounded-full bg-teal/10 text-[26px]">⏳</span>
+        )}
+        <h1 className="text-[22px] font-medium tracking-[-0.4px] text-[#1c1611]">
+          {checking ? "Checking with Paystack…" : "Waiting for Paystack"}
+        </h1>
+        {!checking && (
+          <p className="max-w-[340px] text-[15px] leading-[22px] text-[#8a8177]">
+            {result
+              ? "Paystack hasn’t confirmed this payment yet. If you paid, it’ll show in your wallet within a few minutes."
+              : "We couldn’t check this top-up just now. Please try again."}
+          </p>
+        )}
+        <div className="mt-2 flex w-full max-w-[340px] flex-col gap-3">
+          <button
+            type="button"
+            onClick={() => check(reference)}
+            disabled={checking}
+            className="h-[52px] rounded-[50px] bg-teal text-[14px] tracking-[0.35px] text-teal-ink transition hover:brightness-95 disabled:opacity-60"
+          >
+            Check again
+          </button>
+          <button type="button" onClick={() => router.push("/wallet")} className="text-[14px] font-medium text-[#7a7266] hover:text-[#1c1611]">
+            Back to wallet
+          </button>
+        </div>
+      </div>
     );
   }
 
@@ -147,27 +244,40 @@ export function WalletTopUp({ onClose }: { onClose?: () => void } = {}) {
             </div>
           </div>
 
+          {fee && (
+            <p className="-mt-1 rounded-[12px] border border-[#e5e5e5] bg-[#fafafa] px-[15px] py-[11px] text-[13px] leading-[19px] text-[#221a10]">
+              {`₦${fee.amount.toLocaleString()} + ₦${fee.fee.toLocaleString()} Paystack fee = `}
+              <b>{`₦${fee.total.toLocaleString()}`}</b>
+              {`. Your wallet gets the full ₦${fee.amount.toLocaleString()}.`}
+            </p>
+          )}
+
           {/* privacy banner */}
           <div className="flex items-center gap-[9px] rounded-[12px] bg-[#ebfaff] px-[15px] py-[13px]">
             <span className="grid shrink-0 place-items-center rounded-full border border-[#acebf8] bg-[#dbf8ff] p-[6px]">
               <ShieldTick className="size-5 text-teal" />
             </span>
             <p className="text-[13px] leading-[19px] text-[#221a10]">
-              You&rsquo;ll pay securely through Paystack, card, bank transfer or USSD. Your balance updates the
-              moment Paystack confirms.
+              You&rsquo;ll pay securely on Paystack by card, bank transfer or USSD, then come back here. Your
+              balance updates the moment Paystack confirms.
             </p>
           </div>
         </div>
 
         {/* CTA */}
-        <div className="px-6 py-6">
+        <div className="flex flex-col gap-3 px-6 py-6">
+          {error && (
+            <p role="alert" className="rounded-[12px] border border-[#f5d0c9] bg-[#fff5f3] px-4 py-3 text-[13px] leading-relaxed text-[#a3321f]">
+              {error}
+            </p>
+          )}
           <button
             type="button"
             disabled={!valid || busy}
             onClick={pay}
             className="flex h-[56px] w-full items-center justify-center rounded-[50px] text-[14px] tracking-[0.35px] text-teal-ink transition disabled:cursor-not-allowed disabled:bg-[#d0ebf1] enabled:bg-teal enabled:hover:brightness-95"
           >
-            {busy ? "Processing…" : "Continue to Paystack"}
+            {busy ? "Opening Paystack…" : fee ? `Pay ₦${fee.total.toLocaleString()} on Paystack` : "Continue to Paystack"}
           </button>
         </div>
       </div>

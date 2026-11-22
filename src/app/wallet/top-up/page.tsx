@@ -1,8 +1,13 @@
 import type { Metadata } from "next";
-import { WalletTopUp } from "@/components/dote/WalletTopUp";
+import { Suspense } from "react";
+import { WalletTopUpRoute } from "@/components/dote/WalletTopUp";
 
 export const metadata: Metadata = { title: "Top up" };
 
 export default function WalletTopUpPage() {
-  return <WalletTopUp />;
+  return (
+    <Suspense fallback={null}>
+      <WalletTopUpRoute />
+    </Suspense>
+  );
 }

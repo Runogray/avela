@@ -26,7 +26,7 @@ export interface Bank {
   code: string;
 }
 
-export type LedgerKind = "gift_in" | "settle" | "withdrawal" | "fee" | "reversal";
+export type LedgerKind = "gift_in" | "topup" | "settle" | "withdrawal" | "fee" | "reversal";
 export interface LedgerEntry {
   id: string;
   kind: LedgerKind;
@@ -93,26 +93,38 @@ export function resolveAccount(bankCode: string, accountNumber: string) {
   });
 }
 
-export function topUp(amountKobo: number) {
-  return apiFetch<{ reference: string; checkout_url: string; topup_id: string }>(
-    "/wallet/top-up/",
-    { method: "POST", body: { amount_kobo: amountKobo } },
+/** What a top-up costs: the amount plus Paystack's fee, paid on top. */
+export function topUpFee(amountKobo: number) {
+  return apiFetch<{ amount_kobo: number; fee_kobo: number; total_kobo: number }>(
+    `/wallet/top-up-fee/?amount_kobo=${amountKobo}`,
   );
 }
 
-/** DEV: the stub gateway has no real checkout, so simulate its webhook to
- * confirm the top-up (credits the wallet). Real Paystack calls the webhook. */
-export async function confirmStubTopUp(checkoutUrl: string) {
-  const m = checkoutUrl.match(/stub_[a-z0-9]+/i);
-  if (!m) return;
-  try {
-    await apiFetch("/webhooks/payment/", {
-      method: "POST", body: { reference: m[0] }, auth: false,
-    });
-  } catch {
-    /* best-effort in dev */
-  }
+/** Start a top-up: returns the Paystack page to pay on. Paystack brings the
+ *  host back to /wallet/top-up?reference=... on this site. */
+export function topUp(amountKobo: number) {
+  return apiFetch<{ reference: string; checkout_url: string; topup_id: string; amount_kobo: number; fee_kobo: number }>(
+    "/wallet/top-up/",
+    { method: "POST", body: { amount_kobo: amountKobo, return_origin: window.location.origin } },
+  );
 }
+
+export interface TopUpStatus {
+  reference: string;
+  /** "initiated" = Paystack hasn't confirmed it (yet). */
+  status: "initiated" | "paid" | "failed";
+  amount_kobo: number;
+  fee_kobo: number;
+  paid_at: string | null;
+  created_at: string;
+  balance_kobo: number;
+}
+
+/** Where a top-up stands; the API checks with Paystack if it's still open. */
+export function topUpStatus(reference: string) {
+  return apiFetch<TopUpStatus>(`/wallet/top-up/${encodeURIComponent(reference)}/`);
+}
+
 export function verifyNin(nin: string) {
   return apiFetch<{ nin_verified: boolean }>("/verify-nin/", {
     method: "POST",

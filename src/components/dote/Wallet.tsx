@@ -54,6 +54,7 @@ const BALANCE = 24000;
 export function ledgerToTx(e: LedgerEntry): Tx | null {
   const MAP: Partial<Record<LedgerEntry["kind"], { kind: TxKind; title: string }>> = {
     gift_in: { kind: "gift", title: "Gift received" },
+    topup: { kind: "topup", title: "Top up" },
     withdrawal: { kind: "withdraw", title: "Withdraw" },
     reversal: { kind: "refund", title: "Refund" },
   };
